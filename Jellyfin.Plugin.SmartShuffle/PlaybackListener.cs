@@ -243,8 +243,11 @@ public sealed class PlaybackListener : IHostedService, IDisposable
 
     private void OnPlaybackProgress(object? sender, PlaybackProgressEventArgs e)
     {
-        // This fires every few seconds for every playing session, so bail out early.
-        if (e.Session is null || e.Item is null)
+        // This fires every second for every playing session, so bail out early. Between a player's own
+        // reports, and from the moment it reports starting, Jellyfin raises this once a second with a
+        // position it worked out by adding a second to the last one. Those say nothing about what the
+        // player is doing: one still loading the episode looks like it's playing on from the start.
+        if (e.Session is null || e.Item is null || e.IsAutomated)
         {
             return;
         }
