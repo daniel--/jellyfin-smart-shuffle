@@ -32,6 +32,10 @@ public sealed class PlaybackListener : IHostedService, IDisposable
     // How long to wait for a player to report that it's actually playing before sending commands anyway.
     private static readonly TimeSpan _playingTimeout = TimeSpan.FromSeconds(30);
 
+    // A player that fails to start an episode and tries again reports the failed attempt's stop and the
+    // new attempt's start within a fraction of a second, and Jellyfin can raise them in either order.
+    private static readonly TimeSpan _retryWindow = TimeSpan.FromSeconds(10);
+
     // How long after a seek command the player's progress reports are checked against it.
     private static readonly TimeSpan _seekCheckWindow = TimeSpan.FromSeconds(60);
 
@@ -55,6 +59,9 @@ public sealed class PlaybackListener : IHostedService, IDisposable
 
     // The last episode each session stopped, by session id.
     private readonly ConcurrentDictionary<string, LastStop> _lastStops = new();
+
+    // What each session last started playing, by session id.
+    private readonly ConcurrentDictionary<string, CurrentPlay> _currentPlays = new();
 
     // Sessions that have started an episode but haven't reported progress on it yet, by session id.
     private readonly ConcurrentDictionary<string, PendingStart> _pendingStarts = new();
@@ -134,6 +141,20 @@ public sealed class PlaybackListener : IHostedService, IDisposable
             return;
         }
 
+        // The start of an attempt that has already stopped, arriving late. Whatever the player is doing
+        // now has its own start report.
+        if (e.PlaySessionId is { Length: > 0 }
+            && _lastStops.TryGetValue(e.Session.Id, out var stopped)
+            && stopped.EpisodeId.Equals(episode.Id)
+            && string.Equals(stopped.PlaySessionId, e.PlaySessionId, StringComparison.Ordinal)
+            && DateTime.UtcNow - stopped.At <= _retryWindow)
+        {
+            _logger.LogInformation("Ignoring the start of an attempt at {Episode} that {Client} has already stopped", episode.Name, e.Session.Client);
+            return;
+        }
+
+        _currentPlays[e.Session.Id] = new CurrentPlay(episode.Id, e.PlaySessionId, DateTime.UtcNow);
+
         // A seek still being checked belonged to whatever the session was playing before.
         _pendingSeeks.TryRemove(e.Session.Id, out _);
 
@@ -208,7 +229,25 @@ public sealed class PlaybackListener : IHostedService, IDisposable
 
         if (e.Session is not null)
         {
-            _lastStops[e.Session.Id] = new LastStop(episode.Id, DateTime.UtcNow);
+            // A player that couldn't start the episode and tried again (Jellyfin for Android TV falls back
+            // from direct play this way) reports the failed attempt's stop around the same moment as the
+            // new attempt's start. That stop says nothing about the attempt now playing.
+            if (_currentPlays.TryGetValue(e.Session.Id, out var current)
+                && current.EpisodeId.Equals(episode.Id)
+                && e.PlaySessionId is { Length: > 0 }
+                && current.PlaySessionId is { Length: > 0 }
+                && !string.Equals(current.PlaySessionId, e.PlaySessionId, StringComparison.Ordinal)
+                && DateTime.UtcNow - current.At <= _retryWindow)
+            {
+                _logger.LogInformation(
+                    "Ignoring the stop of an earlier attempt at {Episode} on {Client}, which has started it again",
+                    episode.Name,
+                    e.Session.Client);
+                return;
+            }
+
+            _currentPlays.TryRemove(e.Session.Id, out _);
+            _lastStops[e.Session.Id] = new LastStop(episode.Id, DateTime.UtcNow, e.PlaySessionId);
             _reportedQueues.Remove(e.Session.Id);
             if (_pendingStarts.TryGetValue(e.Session.Id, out var pending) && pending.EpisodeId.Equals(episode.Id))
             {
@@ -233,6 +272,7 @@ public sealed class PlaybackListener : IHostedService, IDisposable
     private void OnSessionEnded(object? sender, SessionEventArgs e)
     {
         _lastStops.TryRemove(e.SessionInfo.Id, out _);
+        _currentPlays.TryRemove(e.SessionInfo.Id, out _);
         _reportedQueues.Remove(e.SessionInfo.Id);
         _pendingSeeks.TryRemove(e.SessionInfo.Id, out _);
         if (_pendingStarts.TryGetValue(e.SessionInfo.Id, out var pending))
@@ -568,7 +608,10 @@ public sealed class PlaybackListener : IHostedService, IDisposable
             _stopping.Token);
     }
 
-    private sealed record LastStop(Guid EpisodeId, DateTime At);
+    private sealed record LastStop(Guid EpisodeId, DateTime At, string? PlaySessionId);
+
+    // PlaySessionId is the id Jellyfin gave the player for this attempt at playing the episode, if it sent one.
+    private sealed record CurrentPlay(Guid EpisodeId, string? PlaySessionId, DateTime At);
 
     // BehindTicks is where the player last reported being, if that was short of the target.
     private sealed record PendingSeek(Guid EpisodeId, long TargetTicks, int Attempts, DateTime SentAt, long? BehindTicks);
